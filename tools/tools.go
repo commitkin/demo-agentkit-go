@@ -1,0 +1,1340 @@
+package tools
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/agent-fox-dev/agentkit-go/core"
+	"github.com/agent-fox-dev/agentkit-go/schema"
+)
+
+// SymbolOptions configures the symbol table behind find_symbol.
+type SymbolOptions struct {
+	// MaxFiles is the file-count bound for a symbol-table build or refresh
+	// pass. Zero or negative means 50 000.
+	MaxFiles int
+	// MaxDuration is the wall-time bound for a symbol-table build or refresh
+	// pass. Zero or negative means 2 s.
+	MaxDuration time.Duration
+}
+
+// Options configures the built-in tool set.
+type Options struct {
+	Workspace *Workspace
+	// SpillDir is where oversized subprocess output is streamed in full
+	// (REQ-TOOL-09d). Empty means a per-workspace subdirectory of
+	// os.TempDir(), created on first spill. Spill files are the EMBEDDER'S to
+	// clean up: the SDK never deletes one, because the path is handed to the
+	// model and to the audit trail, and either may still need it after the
+	// call that produced it has returned.
+	SpillDir string
+	// DisableSpill turns spilling off entirely, for a caller that wants no
+	// file left behind. Without it the requirement's "additionally streamed
+	// to a temp file" is on by default, since a default that silently
+	// dropped the full output would make the marker name a file that does
+	// not exist.
+	DisableSpill bool
+	// Env replaces the subprocess environment. Nil means ReducedEnv(nil)
+	// (REQ-SEC-08) — for every constructor here, not only All(): a tool built
+	// by hand with a nil Env must not inherit the parent's credentials just
+	// because it skipped the aggregate.
+	Env []string
+	// Ignore injects the environment the ignore engine reads. The zero value
+	// reads the real one; NoGlobalExcludes() pins an empty global layer
+	// (NFR-TEST-04).
+	Ignore IgnoreOptions
+	// Symbols configures the symbol table.
+	Symbols SymbolOptions
+	// Index is the optional codesearch index. When set, All() appends
+	// Index.Tools() after the built-in tools, and write_file, edit_file
+	// and the shell tools call Index.Invalidate on every write. Nil means
+	// no index.
+	Index Index
+}
+
+// withDefaults applies the documented zero-value meanings. Every constructor
+// calls it, so the defaults hold for a tool built outside All() too.
+func (o Options) withDefaults() Options {
+	if o.Env == nil {
+		o.Env = ReducedEnv(nil)
+	}
+	if o.DisableSpill {
+		o.SpillDir = ""
+	} else if o.SpillDir == "" {
+		o.SpillDir = defaultSpillDir(workspaceRoot(o))
+	}
+	return o
+}
+
+// defaultSpillDir names the per-workspace spill directory under os.TempDir().
+// The workspace is identified by a hash rather than its basename so two
+// checkouts called "app" do not share a directory, and so the name is safe on
+// every platform in the NFR-COMPAT-06 matrix.
+func defaultSpillDir(root string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(root))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("agentkit-spill-%08x", h.Sum32()))
+}
+
+// workspaceRoot is the root a shell tool runs in, or "" with no workspace.
+func workspaceRoot(opts Options) string {
+	if opts.Workspace == nil {
+		return ""
+	}
+	return opts.Workspace.Root
+}
+
+// All returns the default built-in tool set.
+func All(opts Options) ([]core.Tool, error) {
+	if opts.Workspace == nil {
+		ws, err := NewWorkspace("")
+		if err != nil {
+			return nil, err
+		}
+		opts.Workspace = ws
+	}
+	opts = opts.withDefaults()
+	fs := newFileTools(opts)
+
+	// Wrap the shell tools so they mark the symbol table for revalidation
+	// after the command returns, whatever the outcome, and call
+	// Index.Invalidate("") when an index is set. 02-REQ-6.3, 03-REQ-2.7.
+	wrapShell := func(t core.Tool) core.Tool {
+		orig := t.Execute
+		t.Execute = func(ctx context.Context, in json.RawMessage) core.ToolResult {
+			r := orig(ctx, in)
+			fs.markTableRevalidateAll()
+			if fs.index != nil {
+				fs.index.Invalidate("")
+			}
+			return r
+		}
+		return t
+	}
+
+	builtins := []core.Tool{
+		fs.readFile(),
+		fs.writeFile(),
+		fs.editFile(),
+		fs.listFiles(),
+		fs.findFiles(),
+		fs.searchFiles(),
+		fs.fileOutlineTool(),
+		fs.findSymbolTool(),
+		fs.findReferencesTool(),
+		wrapShell(executeTool(opts)),
+		wrapShell(runCommandTool(opts)),
+	}
+
+	// Append index tools when an index is set. 03-REQ-2.3.
+	if opts.Index != nil {
+		names := make(map[string]bool, len(builtins))
+		for _, t := range builtins {
+			names[t.Name] = true
+		}
+		for _, t := range opts.Index.Tools() {
+			if names[t.Name] {
+				return nil, fmt.Errorf("tools: index tool %q duplicates a built-in tool name", t.Name)
+			}
+			builtins = append(builtins, t)
+		}
+	}
+
+	return builtins, nil
+}
+
+// FileNavigationTools names REQ-TOOL-04e's opt-in set of six.
+//
+// They are in All() because All() is the DEFAULT set, and the requirement's
+// "opt-in" is about the tool policy of REQ-TOOL-10 rather than about this
+// constructor: an embedder scopes a run down with ToolPolicy, and a set that
+// omitted them by default would make the common case the one you have to
+// remember. What the requirement actually turns on is their ABSENCE from the
+// resolved set, which is the prompt builder's business, not this list's.
+func FileNavigationTools() []string {
+	return []string{"list_files", "find_files", "search_files", "file_outline", "find_symbol", "find_references"}
+}
+
+// ExecuteFallbackGuideline is REQ-TOOL-04e's sentence, verbatim.
+//
+// It is not a PromptGuidelines entry on any tool, because its condition is
+// that those tools are MISSING — a per-tool field can only fire when its tool
+// is present, which is the opposite of what the requirement asks for. The
+// prompt builder emits it.
+const ExecuteFallbackGuideline = "Use execute for file operations like ls, rg, find."
+
+// SearchOverExecuteGuideline compares search_files with execute, so it is only
+// sound when both are present. Like ExecuteFallbackGuideline it cannot be a
+// PromptGuidelines entry on a tool, because a per-tool field fires whenever its
+// tool is present, execute or not; the prompt builder emits it.
+const SearchOverExecuteGuideline = "Prefer search_files over execute+grep: it respects .gitignore and returns structured matches."
+
+// ---------------------------------------------------------------- path locks
+
+// pathLocks is REQ-LOOP-12's file mutation queue: a REFCOUNTED per-path mutex
+// keyed on the SYMLINK-RESOLVED absolute path.
+//
+// Keying on the resolved path is what makes two spellings of one file share a
+// lock — `./x.go`, `x.go` and a symlink pointing at it are one file and must
+// serialize, while operations on genuinely different files stay concurrent.
+//
+// Entries are released at refcount zero so the table cannot grow unbounded
+// over a long session.
+type pathLocks struct {
+	mu sync.Mutex
+	m  map[string]*lockEntry
+}
+
+type lockEntry struct {
+	mu  sync.Mutex
+	ref int
+}
+
+func newPathLocks() *pathLocks { return &pathLocks{m: map[string]*lockEntry{}} }
+
+func (p *pathLocks) acquire(path string) func() {
+	p.mu.Lock()
+	e, ok := p.m[path]
+	if !ok {
+		e = &lockEntry{}
+		p.m[path] = e
+	}
+	e.ref++
+	p.mu.Unlock()
+
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		p.mu.Lock()
+		e.ref--
+		if e.ref == 0 {
+			delete(p.m, path)
+		}
+		p.mu.Unlock()
+	}
+}
+
+// lockKey resolves a path for locking. For a file that does not exist yet it
+// resolves the PARENT and rejoins the base, so a not-yet-created file under a
+// symlinked directory still shares a lock with its other spellings (ruling
+// P-48).
+//
+// Only NOT-EXIST falls back to the absolute path (REQ-LOOP-12). Any other
+// resolution error — permission denied, a link loop, an I/O fault — is
+// returned, because a key computed from a path that could not be resolved is
+// a key two spellings of one file might not share, which is the lost update
+// the lock exists to prevent.
+func lockKey(path string) (string, error) {
+	r, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return r, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("tools: cannot resolve %s for locking: %w", path, err)
+	}
+	dir, base := filepath.Split(path)
+	r, err = filepath.EvalSymlinks(filepath.Clean(dir))
+	if err == nil {
+		return filepath.Join(r, base), nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("tools: cannot resolve %s for locking: %w", path, err)
+	}
+	return path, nil
+}
+
+// ---------------------------------------------------------------- file tools
+
+type fileTools struct {
+	ws    *Workspace
+	locks *pathLocks
+	// ig carries the ignore environment with the `git config` lookup memoized
+	// per workspace, so find_files and search_files do not spawn git per call.
+	ig IgnoreOptions
+
+	// symOpts holds the symbol configuration from Options.Symbols.
+	symOpts SymbolOptions
+	// table is the shared symbol table, created lazily on first find_symbol
+	// call and marked dirty by write_file, edit_file and the shell tool
+	// wrappers. It is nil until find_symbol is first called.
+	tableOnce sync.Once
+	table     *symbolTable
+
+	// refCache is the shared reference cache, created lazily on first
+	// find_references call and marked dirty by write_file, edit_file
+	// and shell tools.
+	refCacheOnce sync.Once
+	refCache     atomic.Pointer[referenceCache]
+
+	// testOutlineHook, when set, runs before each outline batch of a
+	// symbol-table build. Tests use it to hold a build open.
+	testOutlineHook func(ctx context.Context)
+
+	// index is the optional codesearch index. When non-nil, write_file,
+	// edit_file and the shell tool wrappers call Invalidate on it.
+	index Index
+}
+
+func newFileTools(opts Options) *fileTools {
+	return &fileTools{
+		ws:      opts.Workspace,
+		locks:   newPathLocks(),
+		ig:      opts.Ignore.cached(),
+		symOpts: opts.Symbols,
+		index:   opts.Index,
+	}
+}
+
+// getTable returns the shared symbol table, creating it on first call.
+// Marking methods (markDirty, markRevalidateAll) are safe to call on a nil
+// table — they are no-ops when find_symbol has never been used.
+func (f *fileTools) getTable() *symbolTable {
+	f.tableOnce.Do(func() {
+		f.table = newSymbolTable()
+	})
+	return f.table
+}
+
+// getRefCache returns the shared reference cache, creating it on first call.
+func (f *fileTools) getRefCache() *referenceCache {
+	f.refCacheOnce.Do(func() {
+		f.refCache.Store(newReferenceCache(f.ws, f))
+	})
+	return f.refCache.Load()
+}
+
+// markTableDirty marks a workspace-relative path dirty in the shared symbol
+// table and reference cache, if they exist. It is a no-op when find_symbol
+// or find_references has never been called.
+func (f *fileTools) markTableDirty(rel string) {
+	if f.table != nil {
+		f.table.markDirty(rel)
+	}
+	if rc := f.refCache.Load(); rc != nil {
+		rc.markDirty(rel)
+	}
+}
+
+// markTableRevalidateAll marks the whole symbol table and reference cache
+// for revalidation, if they exist. It is a no-op when neither has been used.
+func (f *fileTools) markTableRevalidateAll() {
+	if f.table != nil {
+		f.table.markRevalidateAll()
+	}
+	if rc := f.refCache.Load(); rc != nil {
+		rc.markRevalidateAll()
+	}
+}
+
+func (f *fileTools) readFile() core.Tool {
+	return core.Tool{
+		Name: "read_file",
+		Description: "Read a text file. At most 2000 lines or 50KB are returned, " +
+			"whichever comes first.",
+		Builtin: true,
+		InputSchema: schema.Object(
+			schema.Prop("path", schema.String("Path to the file (relative to the workspace, or absolute)")),
+			schema.Opt("offset", schema.Int("1-based line to start from (default 1)")),
+			schema.Opt("limit", schema.Int("Maximum lines to return")),
+		),
+		PromptGuidelines: []string{"Read a file before editing it."},
+		OutputSchema:     schema.Object(schema.Prop("content", schema.String()), schema.Prop("encoding", schema.String())),
+		Execute: func(ctx context.Context, in json.RawMessage) core.ToolResult {
+			var a struct {
+				Path   string `json:"path"`
+				Offset int    `json:"offset"`
+				Limit  int    `json:"limit"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return core.ErrResult("invalid_arguments", err.Error())
+			}
+			abs, err := f.ws.Resolve(a.Path)
+			if err != nil {
+				return core.ErrResult("path_not_allowed", err.Error())
+			}
+			fi, err := os.Stat(abs)
+			if err != nil {
+				return core.ErrResult("read_failed", err.Error())
+			}
+			// Only a regular file is read. A directory is a list_files
+			// question; a FIFO or a device would block the tool — and the
+			// whole batch behind it — on a read that never returns.
+			if !fi.Mode().IsRegular() {
+				return core.ErrResult("not_a_file", notAFile(f.ws.Rel(abs), fi.Mode()))
+			}
+			fh, err := os.Open(abs)
+			if err != nil {
+				return core.ErrResult("read_failed", err.Error())
+			}
+			defer fh.Close()
+			br := bufio.NewReaderSize(fh, 64<<10)
+
+			// Images are detected by MAGIC BYTES, never by extension:
+			// `screenshot.txt` is still a PNG if its first eight bytes say so,
+			// and splitting one into "lines" hands the model kilobytes of
+			// mojibake. Only the head is peeked.
+			head, _ := br.Peek(imageSniffBytes)
+			if format := imageFormat(head); format != "" {
+				return core.ErrResult("unsupported_file", fmt.Sprintf(
+					"%s is a %s image: reading images is not supported", f.ws.Rel(abs), format))
+			}
+
+			// 1-based, with 0 aliased to 1 (ruling P-21).
+			from := a.Offset
+			if from <= 0 {
+				from = 1
+			}
+			limit := a.Limit
+			if limit <= 0 || limit > ReadLineLimit {
+				limit = ReadLineLimit
+			}
+			page, err := readLines(br, from, limit, DefaultByteLimit)
+			if err != nil {
+				return core.ErrResult("read_failed", err.Error())
+			}
+			// An empty file has no lines, and reading it from the start is
+			// not an error: the answer is an empty content, not a rejection.
+			if from > page.total && !(from == 1 && page.total == 0) {
+				return core.ErrResult("offset_past_end",
+					fmt.Sprintf("offset %d is past the end of the file (%d lines)", from, page.total))
+			}
+
+			shown := f.ws.Rel(abs)
+			body := make([]string, 0, len(page.lines)+2)
+			for _, l := range page.lines {
+				if l.long {
+					// REQ-TOOL-09c: a single line over the byte limit is
+					// replaced IN PLACE by a marker naming the shell
+					// workaround, and the read continues past it. Cutting the
+					// line would hand the model a fragment with no way to tell
+					// where it ended.
+					body = append(body, LongLineMarker(l.n, l.size, DefaultByteLimit, shown))
+					continue
+				}
+				body = append(body, l.text)
+			}
+			md := &core.ToolMetadata{TotalLines: int64(page.total), TotalBytes: page.totalBytes}
+			if page.truncatedBy != "" {
+				md.Truncated = true
+				md.TruncatedBy = string(page.truncatedBy)
+			}
+			if page.to < page.total {
+				// One marker, carrying the REAL continuation offset, whichever
+				// limit fired (REQ-TOOL-09b). The byte cut is taken on whole
+				// lines, so the offset it names is the next unseen line.
+				body = append(body, ReadOffsetMarker(from, page.to, page.total))
+			}
+			// A file that is not valid UTF-8 (Latin-1, CP1252, Shift-JIS…)
+			// reaches the model with U+FFFD in place of each invalid byte.
+			// It is not decoded under a guessed charset: the envelope says
+			// so, and the text says what it costs, because edit_file cannot
+			// match a line the model only ever saw with U+FFFD in it.
+			encoding := "utf-8"
+			for _, l := range page.lines {
+				if !l.long && !utf8.ValidString(l.text) {
+					encoding = "unknown (not valid UTF-8)"
+					body = append(body, InvalidUTF8Marker(shown))
+					break
+				}
+			}
+			content := strings.Join(body, "\n")
+			r := core.OKResult(map[string]any{"content": content, "encoding": encoding})
+			r.Metadata = md
+			// The model reads the file itself, not a JSON string containing
+			// it (core.ToolResult.Text): no envelope, no escaping, the
+			// continuation and long-line markers in place as lines of the
+			// text. Data keeps the envelope shape for programmatic readers.
+			r.Text = content
+			return r
+		},
+	}
+}
+
+// imageSniffBytes is how much of a file's head imageFormat needs. The longest
+// signature it knows (RIFF....WEBP) is twelve bytes.
+const imageSniffBytes = 16
+
+// imageFormat names the image format whose signature head begins with, or
+// returns "" for anything else.
+func imageFormat(head []byte) string {
+	switch {
+	case bytes.HasPrefix(head, []byte("\x89PNG\r\n\x1a\n")):
+		return "PNG"
+	case bytes.HasPrefix(head, []byte{0xff, 0xd8, 0xff}):
+		return "JPEG"
+	case bytes.HasPrefix(head, []byte("GIF87a")), bytes.HasPrefix(head, []byte("GIF89a")):
+		return "GIF"
+	case len(head) >= 12 && bytes.HasPrefix(head, []byte("RIFF")) && string(head[8:12]) == "WEBP":
+		return "WebP"
+	}
+	return ""
+}
+
+// EditFileMaxBytes is the largest file edit_file will load. The tool holds
+// the whole file plus its normalised copy plus the result; a 500 MB log is
+// not what exact-match editing is for, and the message names what is.
+const EditFileMaxBytes = 16 << 20
+
+// notAFile is the not_a_file detail: it says what the path IS, since the fix
+// differs — list a directory, use execute on a device or pipe.
+func notAFile(shown string, mode fs.FileMode) string {
+	kind := "not a regular file"
+	switch {
+	case mode.IsDir():
+		kind = "a directory; use list_files"
+	case mode&fs.ModeNamedPipe != 0:
+		kind = "a named pipe"
+	case mode&fs.ModeSocket != 0:
+		kind = "a socket"
+	case mode&fs.ModeDevice != 0:
+		kind = "a device"
+	}
+	return fmt.Sprintf("%s is %s", shown, kind)
+}
+
+// readPage is what readLines returns: the selected window, and the counts the
+// markers need.
+type readPage struct {
+	lines       []readLine
+	to          int // last line number shown, 0 if none
+	total       int
+	totalBytes  int64
+	truncatedBy TruncatedBy
+}
+
+type readLine struct {
+	n    int
+	text string
+	// long marks a line whose size alone exceeds the byte budget. Its text is
+	// not kept; the caller emits REQ-TOOL-09c's marker in its place.
+	long bool
+	size int64
+}
+
+// readLines STREAMS the file, keeping only the lines in [from, from+limit)
+// that fit within maxBytes, and counting the rest. Memory is bounded by the
+// window plus one buffer, not by the file: the previous implementation loaded
+// the whole file and split it, which made a read of the first ten lines of a
+// gigabyte log a gigabyte allocation.
+//
+// Lines are counted the way an editor counts them: "a\nb\n" is two lines,
+// not three. strings.Split's trailing empty element used to inflate every
+// total by one and reject offset=N for an N-line file (REQ-TOOL-09b's marker
+// named a line that did not exist).
+//
+// The byte budget is applied on WHOLE lines, so no line is ever cut mid-rune
+// and the continuation offset the marker names is exactly the first unseen
+// line. A single line over the budget is reported as `long` rather than
+// shown; the caller replaces it with REQ-TOOL-09c's marker and continues.
+func readLines(br *bufio.Reader, from, limit, maxBytes int) (readPage, error) {
+	var (
+		page readPage
+		used int
+		done bool // the window is closed; only counting continues
+	)
+	for {
+		// Only a line that could be shown needs its bytes retained; a line
+		// before the window or after it is measured, not kept — retaining
+		// even a few bytes of each is an allocation per line, which over a
+		// million-line log is the file all over again.
+		keep := 0
+		if !done && page.total+1 >= from {
+			keep = maxBytes + 1
+		}
+		line, size, terminated, err := readLineBounded(br, keep)
+		if err != nil {
+			return readPage{}, err
+		}
+		if !terminated && size == 0 {
+			break // EOF after a terminated line: no trailing line
+		}
+		page.total++
+		page.totalBytes += size
+		if terminated {
+			page.totalBytes++
+		}
+		n := page.total
+		if !done && n >= from {
+			switch {
+			case n-from >= limit:
+				page.truncatedBy = TruncatedByLines
+				done = true
+			case size > int64(maxBytes):
+				page.lines = append(page.lines, readLine{n: n, long: true, size: size})
+				page.to = n
+				page.truncatedBy = TruncatedByBytes
+			case used+len(line)+1 > maxBytes && len(page.lines) > 0:
+				page.truncatedBy = TruncatedByBytes
+				done = true
+			default:
+				page.lines = append(page.lines, readLine{n: n, text: string(line)})
+				page.to = n
+				used += len(line) + 1
+			}
+		}
+		if !terminated {
+			break
+		}
+	}
+	if page.truncatedBy == TruncatedByLines && page.to >= page.total {
+		page.truncatedBy = "" // the limit landed exactly on the last line
+	}
+	return page, nil
+}
+
+// readLineBounded reads one line, keeping at most keep bytes of it and
+// counting all of them. A line longer than the reader's buffer arrives in
+// ErrBufferFull-terminated slices, which is what lets a multi-megabyte line be
+// measured without being held.
+func readLineBounded(br *bufio.Reader, keep int) (line []byte, size int64, terminated bool, err error) {
+	for {
+		chunk, rerr := br.ReadSlice('\n')
+		size += int64(len(chunk))
+		if room := keep - len(line); room > 0 {
+			line = append(line, chunk[:min(room, len(chunk))]...)
+		}
+		switch {
+		case rerr == nil:
+			size-- // the terminator is not part of the line
+			if len(line) > 0 && line[len(line)-1] == '\n' {
+				line = line[:len(line)-1]
+			}
+			return line, size, true, nil
+		case errors.Is(rerr, bufio.ErrBufferFull):
+			continue
+		case errors.Is(rerr, io.EOF):
+			return line, size, false, nil
+		default:
+			return nil, 0, false, rerr
+		}
+	}
+}
+
+func (f *fileTools) writeFile() core.Tool {
+	return core.Tool{
+		Name:         "write_file",
+		OutputSchema: schema.Object(schema.Prop("written", schema.Bool()), schema.Prop("bytes", schema.Int())),
+		Description:  "Write a file, creating or replacing it.",
+		Builtin:      true,
+		PromptGuidelines: []string{
+			"Prefer edit_file for an existing file; write_file replaces the whole file.",
+		},
+		// Sequential: a write has workspace-wide side effects, and one
+		// Sequential tool demotes the whole batch (REQ-LOOP-05a).
+		ExecutionMode: core.Sequential,
+		InputSchema: schema.Object(
+			schema.Prop("path", schema.String("Path to write")),
+			schema.Prop("content", schema.String("Full file content")),
+		),
+		Execute: func(ctx context.Context, in json.RawMessage) core.ToolResult {
+			var a struct {
+				Path    string `json:"path"`
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return core.ErrResult("invalid_arguments", err.Error())
+			}
+			abs, err := f.ws.Resolve(a.Path)
+			if err != nil {
+				return core.ErrResult("path_not_allowed", err.Error())
+			}
+			key, err := lockKey(abs)
+			if err != nil {
+				return core.ErrResult("lock_failed", err.Error())
+			}
+			release := f.locks.acquire(key)
+			defer release()
+
+			// Re-checked under the lock, BEFORE MkdirAll and the open
+			// (REQ-SEC-01): a link planted since Resolve — on the leaf or on
+			// any parent — would otherwise be followed first by MkdirAll,
+			// which builds the missing directories wherever the link points,
+			// and then by WriteFile.
+			if err := f.ws.CheckWriteTarget(abs); err != nil {
+				return core.ErrResult("path_not_allowed", err.Error())
+			}
+			if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+				return core.ErrResult("write_failed", err.Error())
+			}
+			// Mark the path dirty after the write attempt, whether it
+			// succeeds or fails, while still holding the per-path lock
+			// (before the deferred release runs). 02-REQ-6.2.
+			rel := filepath.ToSlash(f.ws.Rel(abs))
+			if err := writeFileAtomic(abs, []byte(a.Content)); err != nil {
+				f.markTableDirty(rel)
+				if f.index != nil {
+					f.index.Invalidate(rel)
+				}
+				return core.ErrResult("write_failed", err.Error())
+			}
+			f.markTableDirty(rel)
+			if f.index != nil {
+				f.index.Invalidate(rel)
+			}
+			r := core.OKResult(map[string]any{"written": true, "bytes": len(a.Content)})
+			r.Text = fmt.Sprintf("Wrote %d bytes to %s", len(a.Content), rel)
+			return r
+		},
+	}
+}
+
+func (f *fileTools) editFile() core.Tool {
+	return core.Tool{
+		Name:         "edit_file",
+		OutputSchema: schema.Object(schema.Prop("edits_applied", schema.Int())),
+		Builtin:      true,
+		Description: "Apply one or more exact-match edits to a file. " +
+			"Every old_string is matched against the ORIGINAL file content, not against " +
+			"the result of an earlier edit in the same call. Each old_string must appear " +
+			"exactly once; if it appears more than once the call is rejected, so include " +
+			"enough surrounding context to make it unique.",
+		ExecutionMode: core.Sequential,
+		InputSchema: schema.Object(
+			schema.Prop("path", schema.String("Path to edit")),
+			schema.Prop("edits", schema.Array(
+				schema.Object(
+					schema.Prop("old_string", schema.String("Exact text to replace; must be unique in the file")),
+					schema.Prop("new_string", schema.String("Replacement text")),
+				), "Edits to apply, all matched against the original content")),
+		),
+		// PrepareArguments repairs the three shapes models actually emit
+		// (REQ-TOOL-11.1). Each was observed, not imagined.
+		PrepareArguments: repairEditArgs,
+		Execute: func(ctx context.Context, in json.RawMessage) core.ToolResult {
+			var a struct {
+				Path  string `json:"path"`
+				Edits []Edit `json:"edits"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return core.ErrResult("invalid_arguments", err.Error())
+			}
+			abs, err := f.ws.Resolve(a.Path)
+			if err != nil {
+				return core.ErrResult("path_not_allowed", err.Error())
+			}
+			key, err := lockKey(abs)
+			if err != nil {
+				return core.ErrResult("lock_failed", err.Error())
+			}
+			release := f.locks.acquire(key)
+			defer release()
+
+			fi, err := os.Stat(abs)
+			if err != nil {
+				return core.ErrResult("read_failed", err.Error())
+			}
+			if !fi.Mode().IsRegular() {
+				return core.ErrResult("not_a_file", notAFile(f.ws.Rel(abs), fi.Mode()))
+			}
+
+			// Mark the path dirty after the edit attempt, whether it
+			// succeeds or fails, while still holding the per-path lock
+			// (before the deferred release runs). 02-REQ-6.2, 03-REQ-2.6.
+			// Only once the file is known to exist: an edit of a mistyped
+			// path changed nothing, and marking it would cost the symbol
+			// table and the code index a revalidation for nothing.
+			rel := filepath.ToSlash(f.ws.Rel(abs))
+			defer f.markTableDirty(rel)
+			defer func() {
+				if f.index != nil {
+					f.index.Invalidate(rel)
+				}
+			}()
+			if fi.Size() > EditFileMaxBytes {
+				return core.ErrResult("file_too_large", fmt.Sprintf(
+					"%s is %d bytes, over edit_file's %d byte limit; use execute with sed "+
+						"or a script for a file this size", f.ws.Rel(abs), fi.Size(), EditFileMaxBytes))
+			}
+			raw, err := os.ReadFile(abs)
+			if err != nil {
+				return core.ErrResult("read_failed", err.Error())
+			}
+			content, bom, ending := NormalizeForEdit(string(raw))
+
+			out, n, err := ApplyEdits(content, a.Edits)
+			if err != nil {
+				var ee *EditError
+				if ok := asEditError(err, &ee); ok {
+					return core.ErrResult("edit_"+ee.Phase, ee.Text)
+				}
+				return core.ErrResult("edit_failed", err.Error())
+			}
+			// Same re-check as write_file, for the same reason (REQ-SEC-01).
+			if err := f.ws.CheckWriteTarget(abs); err != nil {
+				return core.ErrResult("path_not_allowed", err.Error())
+			}
+			if err := writeFileAtomic(abs, []byte(Restore(out, bom, ending))); err != nil {
+				return core.ErrResult("write_failed", err.Error())
+			}
+			r := core.OKResult(map[string]any{"edits_applied": n})
+			r.Metadata = &core.ToolMetadata{LineEnding: string(ending)}
+			r.Text = fmt.Sprintf("Applied %d %s to %s", n, plural(n, "edit", "edits"), rel)
+			return r
+		},
+	}
+}
+
+func asEditError(err error, out **EditError) bool {
+	if e, ok := err.(*EditError); ok {
+		*out = e
+		return true
+	}
+	return false
+}
+
+// repairEditArgs handles the three malformed shapes models emit for edit_file
+// (REQ-TOOL-11.1):
+//
+//  1. edits delivered as a JSON STRING instead of an array
+//  2. a bare {old_string, new_string} object instead of a one-element array
+//  3. legacy top-level old_string/new_string keys
+//
+// Repairing them here rather than rejecting saves a turn each time, and the
+// alternative — widening the schema to accept all three — would make the
+// schema itself lie about the contract.
+func repairEditArgs(args map[string]any) map[string]any {
+	out := make(map[string]any, len(args))
+	for k, v := range args {
+		out[k] = v
+	}
+
+	// (1) a JSON string where an array belongs — repaired first if it does
+	// not parse as written (repairEditsJSON).
+	if s, ok := out["edits"].(string); ok {
+		var parsed any
+		if err := json.Unmarshal([]byte(s), &parsed); err == nil {
+			out["edits"] = parsed
+		} else if err := json.Unmarshal([]byte(repairEditsJSON(s)), &parsed); err == nil && looksLikeEdits(parsed) {
+			out["edits"] = parsed
+		}
+	}
+	// (2) a bare object instead of a one-element array
+	if m, ok := out["edits"].(map[string]any); ok {
+		out["edits"] = []any{m}
+	}
+	// (3) legacy top-level keys
+	if _, hasEdits := out["edits"]; !hasEdits {
+		oldS, hasOld := out["old_string"]
+		newS, hasNew := out["new_string"]
+		if hasOld && hasNew {
+			out["edits"] = []any{map[string]any{"old_string": oldS, "new_string": newS}}
+			delete(out, "old_string")
+			delete(out, "new_string")
+		}
+	}
+	return out
+}
+
+// repairEditsJSON repairs the two corruptions seen when a model writes edits
+// as a JSON string, touching only structure — never the text inside a JSON
+// string:
+//
+//   - `">` where `":"` or `":` belongs after a key (`{"old_string">\tfoo…`):
+//     the `>` becomes `:`, plus the opening quote of the value when the value
+//     does not start with one;
+//   - a trailing comma before `]` or `}`;
+//   - a raw control character (tab, newline) inside a string, which the
+//     outer JSON's decoding left there and inner JSON forbids, is escaped.
+//
+// The result is only used if it then parses into edit objects; a string that
+// is still not an edit list is left for validation to refuse.
+func repairEditsJSON(s string) string {
+	var b strings.Builder
+	inString, escaped, afterString := false, false, false
+	next := func(i int) byte { // the next non-space byte after i, or 0
+		for j := i + 1; j < len(s); j++ {
+			switch s[j] {
+			case ' ', '\t', '\n', '\r':
+				continue
+			}
+			return s[j]
+		}
+		return 0
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if c < 0x20 && !escaped {
+				// A raw control character: the model's own JSON-in-a-string
+				// had its escapes decoded once by the outer JSON, leaving a
+				// literal tab or newline that inner JSON forbids.
+				fmt.Fprintf(&b, `\u%04x`, c)
+				continue
+			}
+			b.WriteByte(c)
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString, afterString = false, true
+			}
+			continue
+		}
+		switch {
+		case c == '"':
+			inString = true
+			b.WriteByte(c)
+		case c == '>' && afterString:
+			b.WriteByte(':')
+			if next(i) != '"' {
+				b.WriteByte('"')
+				inString = true
+			}
+		case c == ',' && (next(i) == ']' || next(i) == '}'):
+			// dropped
+		default:
+			b.WriteByte(c)
+		}
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '"' {
+			afterString = false
+		}
+	}
+	return b.String()
+}
+
+// looksLikeEdits reports whether v is what repairEditArgs may substitute for
+// an edits string: an edit object, or an array of them.
+func looksLikeEdits(v any) bool {
+	isEdit := func(x any) bool {
+		m, ok := x.(map[string]any)
+		if !ok {
+			return false
+		}
+		_, hasOld := m["old_string"]
+		return hasOld
+	}
+	if arr, ok := v.([]any); ok {
+		if len(arr) == 0 {
+			return false
+		}
+		for _, x := range arr {
+			if !isEdit(x) {
+				return false
+			}
+		}
+		return true
+	}
+	return isEdit(v)
+}
+
+func (f *fileTools) listFiles() core.Tool {
+	return core.Tool{
+		Name: "list_files",
+		OutputSchema: schema.Object(
+			schema.Prop("entries", schema.Array(schema.String())),
+			schema.Prop("truncated", schema.Bool()),
+			schema.Opt("note", schema.String()),
+		),
+		Description: "List the entries of a directory, directories with a trailing /. " +
+			"Does not apply .gitignore.",
+		Builtin: true,
+		InputSchema: schema.Object(
+			schema.Opt("path", schema.String("Directory to list (default the workspace root)")),
+			schema.Opt("limit", schema.Int(fmt.Sprintf("Maximum entries (default %d, at most %d)",
+				ListEntryDefault, ListEntryCap))),
+		),
+		Execute: func(ctx context.Context, in json.RawMessage) core.ToolResult {
+			var a struct {
+				Path  string `json:"path"`
+				Limit int    `json:"limit"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return core.ErrResult("invalid_arguments", err.Error())
+			}
+			if a.Path == "" {
+				a.Path = "."
+			}
+			abs, err := f.ws.Resolve(a.Path)
+			if err != nil {
+				return core.ErrResult("path_not_allowed", err.Error())
+			}
+			des, err := os.ReadDir(abs)
+			if err != nil {
+				return core.ErrResult("list_failed", err.Error())
+			}
+			limit := clampLimit(a.Limit, ListEntryDefault, ListEntryCap)
+			entries := make([]string, 0, len(des))
+			for _, de := range des {
+				n := de.Name()
+				isDir := de.IsDir()
+				if !isDir && de.Type()&fs.ModeSymlink != 0 {
+					// A symlink to a directory lists like a directory: the
+					// model's next call is list_files on it, and without the
+					// suffix it would read_file it and be told not_a_file.
+					if st, err := os.Stat(filepath.Join(abs, n)); err == nil && st.IsDir() {
+						isDir = true
+					}
+				}
+				if isDir {
+					n += "/"
+				}
+				entries = append(entries, n)
+			}
+			sort.Strings(entries)
+			truncated := len(entries) > limit
+			r := core.OKResult(map[string]any{"entries": entries, "truncated": truncated})
+			note := ""
+			if truncated {
+				entries = entries[:limit]
+				r.Data["entries"] = entries
+				// The marker is a separate key, as in find_files. Appended to
+				// `entries` it was indistinguishable from a file called
+				// "[500 entries limit reached...]" (REQ-TOOL-09b).
+				note = ListMarker(limit)
+				r.Data["note"] = note
+				r.Metadata = &core.ToolMetadata{Truncated: true, TruncatedBy: string(TruncatedByLines)}
+			}
+			r.Text = renderList(entries, note, "No entries.")
+			return r
+		},
+	}
+}
+
+func (f *fileTools) findFiles() core.Tool {
+	return core.Tool{
+		Name: "find_files",
+		OutputSchema: schema.Object(
+			schema.Prop("files", schema.Array(schema.String())),
+			schema.Prop("truncated", schema.Bool()),
+			schema.Opt("marker", schema.String()),
+		),
+		Description: "Find files by glob pattern, skipping .gitignored paths.",
+		Builtin:     true,
+		InputSchema: schema.Object(
+			schema.Prop("pattern", schema.String("Glob pattern, e.g. **/*.py or src/**/*.ts")),
+			schema.Opt("path", schema.String("Directory to search from (default the workspace root)")),
+			schema.Opt("file_type", schema.String("What to match: \"file\" (default), \"dir\" or \"any\"")),
+			schema.Opt("limit", schema.Int(fmt.Sprintf("Maximum results (default %d, at most %d)",
+				FindResultDefault, FindResultCap))),
+		),
+		Execute: func(ctx context.Context, in json.RawMessage) core.ToolResult {
+			var a struct {
+				Pattern  string `json:"pattern"`
+				Path     string `json:"path"`
+				FileType string `json:"file_type"`
+				Limit    int    `json:"limit"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return core.ErrResult("invalid_arguments", err.Error())
+			}
+			if a.Path == "" {
+				a.Path = "."
+			}
+			// REQ-TOOL-04's table: file_type string (default "file").
+			// "directory" is accepted as a spelling of "dir" because models
+			// emit both.
+			wantFiles, wantDirs := true, false
+			switch strings.ToLower(strings.TrimSpace(a.FileType)) {
+			case "", "file":
+			case "dir", "directory":
+				wantFiles, wantDirs = false, true
+			case "any":
+				wantDirs = true
+			default:
+				return core.ErrResult("invalid_arguments",
+					fmt.Sprintf("file_type must be \"file\", \"dir\" or \"any\", not %q", a.FileType))
+			}
+			root, err := f.ws.Resolve(a.Path)
+			if err != nil {
+				return core.ErrResult("path_not_allowed", err.Error())
+			}
+			limit := clampLimit(a.Limit, FindResultDefault, FindResultCap)
+			// Never nil: no match is "files": [], not null (06-REQ-4.5).
+			found := []string{}
+			truncated := false
+			err = Walk(ctx, f.ws, root, WalkOptions{Ignore: f.ig, IncludeHidden: true}, func(rel string, d fs.DirEntry) error {
+				if d.IsDir() {
+					if wantDirs && MatchGlob(a.Pattern, rel) {
+						// Suffixed like list_files, so a directory is
+						// distinguishable from a file under file_type=any.
+						if len(found) >= limit {
+							truncated = true
+							return filepath.SkipAll
+						}
+						found = append(found, rel+"/")
+					}
+					return nil
+				}
+				if wantFiles && MatchGlob(a.Pattern, rel) {
+					if len(found) >= limit {
+						truncated = true
+						return filepath.SkipAll
+					}
+					found = append(found, rel)
+				}
+				return nil
+			})
+			if err != nil && ctx.Err() != nil {
+				return core.ErrResult("aborted", "Operation aborted")
+			}
+			sort.Strings(found)
+			data := map[string]any{"files": found, "truncated": truncated}
+			r := core.OKResult(data)
+			marker := ""
+			if truncated {
+				marker = FindMarker(limit)
+				data["marker"] = marker
+				r.Metadata = &core.ToolMetadata{Truncated: true, TruncatedBy: string(TruncatedByLines)}
+			}
+			r.Text = renderList(found, marker, fmt.Sprintf("No files match %q.", a.Pattern))
+			return r
+		},
+	}
+}
+
+// clampLimit applies a tool's default and cap to a model-supplied limit:
+// absent or non-positive means the default, over the cap means the cap.
+func clampLimit(n, def, cap int) int {
+	switch {
+	case n <= 0:
+		return def
+	case n > cap:
+		return cap
+	}
+	return n
+}
+
+// renderList is the model-facing text for list_files and find_files: one
+// entry per line, then the truncation marker when there is one. An empty
+// list renders the empty sentence, never the JSON envelope.
+func renderList(entries []string, marker, empty string) string {
+	if len(entries) == 0 {
+		return empty
+	}
+	out := strings.Join(entries, "\n")
+	if marker != "" {
+		out += "\n" + marker
+	}
+	return out
+}
+
+// ------------------------------------------------------------------- execute
+
+func executeTool(opts Options) core.Tool {
+	opts = opts.withDefaults()
+	return core.Tool{
+		Name:         "execute",
+		OutputSchema: execResultOutputSchema(),
+		Builtin:      true,
+		Description: "Run a shell command in the workspace root. Pipes, redirection, && and $() " +
+			"all work. Only the last 50 KB of output is kept, so the tail of a failing build " +
+			"is preserved. No default timeout; pass timeout_s for anything that may not exit. " +
+			"A background process must redirect its output (> log 2>&1 &) or it is killed " +
+			"when the tool returns.",
+		// Sequential: a command has process-wide side effects.
+		ExecutionMode: core.Sequential,
+		InputSchema: schema.Object(
+			schema.Prop("command", schema.String("The shell command to run")),
+			schema.Opt("timeout_s", schema.Int("Seconds before the process tree is killed")),
+		),
+		Execute: func(ctx context.Context, in json.RawMessage) core.ToolResult {
+			var a struct {
+				Command  string `json:"command"`
+				TimeoutS *int   `json:"timeout_s"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return core.ErrResult("invalid_arguments", err.Error())
+			}
+			if strings.TrimSpace(a.Command) == "" {
+				return core.ErrResult("invalid_arguments", "command is empty")
+			}
+			timeout, err := timeoutArg(a.TimeoutS)
+			if err != nil {
+				return core.ErrResult("invalid_arguments", err.Error())
+			}
+			// Stdin, LogPath and KeepHead are deliberately unset:
+			// REQ-TOOL-06 null-device stdin, tail truncation at
+			// DefaultByteLimit, spill to SpillDir.
+			res, err := Run(ctx, a.Command, ExecOptions{
+				Dir:      workspaceRoot(opts),
+				Timeout:  timeout,
+				MaxBytes: DefaultByteLimit,
+				SpillDir: opts.SpillDir,
+				Env:      opts.Env,
+			})
+			if err != nil {
+				return core.ErrResult("exec_failed", err.Error())
+			}
+			return execResultToTool(res, timeout)
+		},
+	}
+}
+
+// timeoutArg validates REQ-TOOL-06's timeout_s: optional with NO default, and
+// when supplied it must be POSITIVE. The argument is a pointer so that a
+// supplied 0 is distinguishable from an absent one; with a plain int a model
+// that sent timeout_s=0 — or a negative number — silently got "no timeout",
+// which is the one thing a caller who typed a timeout did not ask for.
+func timeoutArg(s *int) (time.Duration, error) {
+	if s == nil {
+		return 0, nil
+	}
+	if *s <= 0 {
+		return 0, fmt.Errorf("timeout_s must be positive when supplied, got %d", *s)
+	}
+	return time.Duration(*s) * time.Second, nil
+}
+
+// execOutputSchema is the one schema of execResultToTool's Data, shared by
+// execute and run_command so the two cannot drift apart. Data
+// carries it on a failed outcome as well as on success (06-REQ-7.2).
+var execOutputSchema = schema.Object(
+	schema.Prop("output", schema.String()),
+	schema.Prop("exit_code", schema.Int()),
+	schema.Prop("outcome", schema.Enum("", string(OutcomeOK), string(OutcomeExit),
+		string(OutcomeSignal), string(OutcomeTimeout), string(OutcomeAbort))),
+)
+
+// execResultOutputSchema returns the shared subprocess output schema. It is
+// one value, not a fresh copy per tool; callers must not modify it.
+func execResultOutputSchema() *schema.Schema { return execOutputSchema }
+
+// execResultToTool is the REQ-TOOL-08 envelope for a subprocess result.
+//
+// Shared by execute and run_command: the envelope is a property of having run
+// a subprocess, not of how the command was spelled, and two copies would drift on the next field added to ToolMetadata.
+//
+// The model reads the output ITSELF (core.ToolResult.Text), followed by one
+// status line only when there is something to say: `[exit 1]`, `[timeout
+// after 30s]`, `[aborted]`, `[killed by signal 9]`. A command that exited 0
+// adds nothing — "exit_code":0,"outcome":"ok" on every successful call is
+// pure cost. Data keeps exit_code and outcome for programmatic readers.
+//
+// IOErr is deliberately not rendered into the tool result (04-REQ-6.4):
+// only Output, Outcome, ExitCode, Truncated, TotalBytes, SpillPath and
+// Duration are read from the ExecResult.
+func execResultToTool(res ExecResult, timeout time.Duration) core.ToolResult {
+	code := res.ExitCode
+	md := &core.ToolMetadata{
+		Truncated:  res.Truncated,
+		TotalBytes: res.TotalBytes,
+		SpillPath:  res.SpillPath,
+		DurationMS: res.Duration.Milliseconds(),
+		ExitCode:   &code,
+		Outcome:    string(res.Outcome),
+	}
+	if res.Truncated {
+		md.TruncatedBy = string(TruncatedByBytes)
+	}
+	out := core.ToolResult{
+		OK:       res.Outcome == OutcomeOK,
+		Data:     map[string]any{"output": res.Output, "exit_code": code, "outcome": string(res.Outcome)},
+		Metadata: md,
+	}
+	if !out.OK {
+		out.Error = "command_" + string(res.Outcome)
+	}
+	out.Text = res.Output
+	if status := execStatusLine(res, timeout); status != "" {
+		if out.Text != "" && !strings.HasSuffix(out.Text, "\n") {
+			out.Text += "\n"
+		}
+		out.Text += status
+	}
+	return out
+}
+
+// execStatusLine is the trailing status for a subprocess result, empty for a
+// clean exit.
+func execStatusLine(res ExecResult, timeout time.Duration) string {
+	switch res.Outcome {
+	case OutcomeExit:
+		return fmt.Sprintf("[exit %d]", res.ExitCode)
+	case OutcomeTimeout:
+		if timeout > 0 {
+			return fmt.Sprintf("[timeout after %s]", timeout)
+		}
+		return "[timeout]"
+	case OutcomeAbort:
+		return "[aborted]"
+	case OutcomeSignal:
+		if res.ExitCode > 128 {
+			return fmt.Sprintf("[killed by signal %d]", res.ExitCode-128)
+		}
+		return "[killed by signal]"
+	}
+	return ""
+}
+
+// runCommandTool is REQ-TOOL-06's structured variant.
+//
+// The model picks between this and `execute` by NAME, which is the point: a
+// shell-features argument on one tool would be a choice the model gets wrong
+// silently. Here there is no shell at all, so a path with a space or a
+// semicolon in it is just an argument.
+func runCommandTool(opts Options) core.Tool {
+	opts = opts.withDefaults()
+	return core.Tool{
+		Name:         "run_command",
+		OutputSchema: execResultOutputSchema(),
+		Builtin:      true,
+		Description: "Run a program with an explicit argument list and NO shell. " +
+			"Pipes, redirection, globs and $() do not work here — use execute for those. " +
+			"Prefer this when arguments come from data, since nothing is re-parsed.",
+		ExecutionMode: core.Sequential,
+		InputSchema: schema.Object(
+			schema.Prop("argv", schema.Array(schema.String(),
+				"Program and arguments, e.g. [\"git\", \"commit\", \"-m\", \"a message\"]")),
+			schema.Opt("timeout_s", schema.Int("Seconds before the process tree is killed")),
+		),
+		PromptGuidelines: []string{
+			"Use run_command when an argument contains spaces or shell metacharacters; " +
+				"nothing is re-parsed by a shell.",
+		},
+		Execute: func(ctx context.Context, in json.RawMessage) core.ToolResult {
+			var a struct {
+				Argv     []string `json:"argv"`
+				TimeoutS *int     `json:"timeout_s"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return core.ErrResult("invalid_arguments", err.Error())
+			}
+			if len(a.Argv) == 0 || strings.TrimSpace(a.Argv[0]) == "" {
+				return core.ErrResult("invalid_arguments",
+					"argv must name a program as its first element")
+			}
+			timeout, err := timeoutArg(a.TimeoutS)
+			if err != nil {
+				return core.ErrResult("invalid_arguments", err.Error())
+			}
+			// Stdin, LogPath and KeepHead are deliberately unset:
+			// REQ-TOOL-06 null-device stdin, tail truncation at
+			// DefaultByteLimit, spill to SpillDir.
+			res, err := RunArgv(ctx, a.Argv, ExecOptions{
+				Dir:      workspaceRoot(opts),
+				Timeout:  timeout,
+				MaxBytes: DefaultByteLimit,
+				SpillDir: opts.SpillDir,
+				Env:      opts.Env,
+			})
+			if err != nil {
+				return core.ErrResult("exec_failed", err.Error())
+			}
+			return execResultToTool(res, timeout)
+		},
+	}
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}

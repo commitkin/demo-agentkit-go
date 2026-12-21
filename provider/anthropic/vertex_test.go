@@ -1,0 +1,458 @@
+package anthropic_test
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"golang.org/x/oauth2"
+
+	"github.com/agent-fox-dev/agentkit-go/core"
+	"github.com/agent-fox-dev/agentkit-go/provider/anthropic"
+)
+
+// testGoogleToken is the Google access token the Vertex tests authorize with.
+const testGoogleToken = "ya29.test-adc-token"
+
+// sent drives one request through the provider and returns what the transport
+// saw. No network, no key, no process environment (NFR-TEST-01, NFR-TEST-04):
+// the deployment is decided from the injected env alone.
+func sent(t *testing.T, opts anthropic.Options, env map[string]string) *http.Request {
+	t.Helper()
+	var got *http.Request
+	req := core.Request{
+		Messages: core.Messages{core.UserMessage{Content: core.Content{core.TextBlock{Text: "hi"}}}},
+	}
+	opts.Env = env
+	opts.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+		got = r.Clone(r.Context())
+		if r.Body != nil {
+			b, _ := io.ReadAll(r.Body)
+			got.Body = io.NopCloser(strings.NewReader(string(b)))
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{},
+			Body: io.NopCloser(strings.NewReader(streamFixture()))}, nil
+	})
+	if opts.Getenv == nil {
+		opts.Getenv = func(string) string { return "" }
+	}
+	if opts.VertexTokenSource == nil {
+		// Never this machine's Application Default Credentials.
+		opts.VertexTokenSource = oauth2.StaticTokenSource(&oauth2.Token{AccessToken: testGoogleToken})
+	}
+	stream(anthropic.Provider(*testModel(), opts), context.Background(), req).Result()
+	return got
+}
+
+// TestSwitchingToVertexIsAConfigChangeNotAProviderSwap is NFR-COMPAT-05.
+//
+// The requirement is not "Vertex works" — it is that the SAME wire API
+// implementation serves both deployments and that moving between them touches
+// configuration only. Each case changes one piece of config and nothing else.
+func TestSwitchingToVertexIsAConfigChangeNotAProviderSwap(t *testing.T) {
+	const path = "/v1/projects/proj-1/locations/us-east5/publishers/anthropic/" +
+		"models/claude-test:streamRawPredict"
+
+	cases := []struct {
+		name string
+		opts anthropic.Options
+		env  map[string]string
+		want string
+	}{
+		{
+			name: "the default is the direct deployment",
+			env:  map[string]string{"ANTHROPIC_API_KEY": "sk-ant-x"},
+			want: "https://api.anthropic.com/v1/messages",
+		},
+		{
+			name: "a project on Options is the whole switch, host included",
+			opts: anthropic.Options{VertexProject: "proj-1", VertexLocation: "us-east5"},
+			want: "https://us-east5-aiplatform.googleapis.com" + path,
+		},
+		{
+			// The reported environment, spelled exactly: the flag plus the
+			// coordinates, no key anywhere.
+			name: "CLAUDE_CODE_USE_VERTEX selects it with the coordinates from the environment",
+			env: map[string]string{
+				"CLAUDE_CODE_USE_VERTEX":      "1",
+				"ANTHROPIC_VERTEX_PROJECT_ID": "proj-1",
+				"CLOUD_ML_REGION":             "us-east5",
+			},
+			want: "https://us-east5-aiplatform.googleapis.com" + path,
+		},
+		{
+			// GOOGLE_CLOUD_PROJECT may SUPPLY a project once something else
+			// has selected the deployment (ruling L-12).
+			name: "the project may come from the ambient GCP environment",
+			env: map[string]string{
+				"CLAUDE_CODE_USE_VERTEX": "true",
+				"GOOGLE_CLOUD_PROJECT":   "proj-1",
+				"GOOGLE_CLOUD_LOCATION":  "us-east5",
+			},
+			want: "https://us-east5-aiplatform.googleapis.com" + path,
+		},
+		{
+			// A proxy in front of Vertex: the path shape is Vertex's, the host
+			// is the operator's, and it beats ANTHROPIC_BASE_URL because the
+			// two name different upstreams.
+			name: "ANTHROPIC_VERTEX_BASE_URL beats the general base URL",
+			env: map[string]string{
+				"CLAUDE_CODE_USE_VERTEX":      "1",
+				"ANTHROPIC_VERTEX_PROJECT_ID": "proj-1",
+				"CLOUD_ML_REGION":             "us-east5",
+				"ANTHROPIC_BASE_URL":          "https://general.proxy.example.com",
+				"ANTHROPIC_VERTEX_BASE_URL":   "https://vertex.proxy.example.com",
+			},
+			want: "https://vertex.proxy.example.com" + path,
+		},
+		{
+			// No region named anywhere. The global endpoint is the only one
+			// that needs no regional prefix, so it is the safe default.
+			name: "no location falls back to the global endpoint",
+			env: map[string]string{
+				"CLAUDE_CODE_USE_VERTEX":      "1",
+				"ANTHROPIC_VERTEX_PROJECT_ID": "proj-1",
+			},
+			want: "https://aiplatform.googleapis.com/v1/projects/proj-1/locations/global/" +
+				"publishers/anthropic/models/claude-test:streamRawPredict",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := sent(t, c.opts, c.env)
+			if r == nil {
+				t.Fatal("no request was made")
+			}
+			if got := r.URL.String(); got != c.want {
+				t.Errorf("request URL =\n  %s\nwant\n  %s", got, c.want)
+			}
+		})
+	}
+}
+
+// TestTheFlagVariableSetToZeroDoesNotSelectVertex: a flag's value IS its
+// grammar. Presence would make "turn it off" impossible to write.
+func TestTheFlagVariableSetToZeroDoesNotSelectVertex(t *testing.T) {
+	for _, off := range []string{"0", "false", "no", "off", "OFF"} {
+		env := map[string]string{"CLAUDE_CODE_USE_VERTEX": off, "ANTHROPIC_API_KEY": "sk-ant-x"}
+		if got := sent(t, anthropic.Options{}, env).URL.String(); got !=
+			"https://api.anthropic.com/v1/messages" {
+			t.Errorf("CLAUDE_CODE_USE_VERTEX=%q gave %s, want the direct deployment", off, got)
+		}
+	}
+}
+
+// TestAnAnthropicAPIKeyIsNeverSentToTheVertexEndpoint.
+//
+// A workstation that used to call Anthropic directly still has
+// ANTHROPIC_API_KEY set. Forwarding it hands a first-party credential to a
+// third party in a header they have no use for — a deployment switch that
+// silently exfiltrates the old deployment's key.
+func TestAnAnthropicAPIKeyIsNeverSentToTheVertexEndpoint(t *testing.T) {
+	r := sent(t, anthropic.Options{}, map[string]string{
+		"CLAUDE_CODE_USE_VERTEX":      "1",
+		"ANTHROPIC_VERTEX_PROJECT_ID": "proj-1",
+		"ANTHROPIC_API_KEY":           "sk-ant-leftover-from-the-old-deployment",
+	})
+	if got := r.Header.Get("x-api-key"); got != "" {
+		t.Fatalf("x-api-key = %q; an Anthropic key must never reach a Google endpoint", got)
+	}
+	if got := r.Header.Get("Authorization"); got != "Bearer "+testGoogleToken {
+		t.Fatalf("Authorization = %q; Vertex authorizes with the Google credential, and an "+
+			"x-api-key credential must be dropped, not re-scheme'd into a bearer token", got)
+	}
+
+	// The converse: a bearer token IS the Vertex credential — a gcloud access
+	// token in ANTHROPIC_AUTH_TOKEN is the dependency-free way to authenticate.
+	r = sent(t, anthropic.Options{}, map[string]string{
+		"CLAUDE_CODE_USE_VERTEX":      "1",
+		"ANTHROPIC_VERTEX_PROJECT_ID": "proj-1",
+		"ANTHROPIC_AUTH_TOKEN":        "ya29.access-token",
+	})
+	if got := r.Header.Get("Authorization"); got != "Bearer ya29.access-token" {
+		t.Fatalf("Authorization = %q, want the bearer token to survive", got)
+	}
+}
+
+// TestTheVertexBodyOmitsTheModelAndCarriesTheAnthropicVersion pins the two
+// body-shaped halves of the wire delta, which the SDK's Vertex option applies. Both are 400s when wrong, and the
+// model field is the one an omitempty-style struct would get silently right
+// and a required one would get silently wrong.
+func TestTheVertexBodyOmitsTheModelAndCarriesTheAnthropicVersion(t *testing.T) {
+	r := sent(t, anthropic.Options{VertexProject: "proj-1"}, nil)
+
+	raw, _ := io.ReadAll(r.Body)
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("body is not JSON: %v", err)
+	}
+	if _, ok := body["model"]; ok {
+		t.Errorf("body names a model: %s\nVertex names it in the URL and rejects the field", raw)
+	}
+	if got := body["anthropic_version"]; got != anthropic.VertexAPIVersion {
+		t.Errorf("anthropic_version = %v, want %q", got, anthropic.VertexAPIVersion)
+	}
+
+	// The direct deployment is untouched by both changes.
+	r = sent(t, anthropic.Options{}, map[string]string{"ANTHROPIC_API_KEY": "sk-ant-x"})
+	if got := r.Header.Get("anthropic-version"); got != anthropic.APIVersion {
+		t.Errorf("direct anthropic-version = %q, want %q", got, anthropic.APIVersion)
+	}
+	raw, _ = io.ReadAll(r.Body)
+	body = nil
+	_ = json.Unmarshal(raw, &body)
+	if body["model"] != "claude-test" {
+		t.Errorf("direct body model = %v, want claude-test", body["model"])
+	}
+	if _, ok := body["anthropic_version"]; ok {
+		t.Errorf("the direct body must not carry anthropic_version: %s", raw)
+	}
+}
+
+// TestASelectedVertexDeploymentWithNoProjectFailsSaying So. The alternative is
+// the direct path on a Vertex host: a 404 several layers down whose message
+// names neither Vertex nor the missing project.
+func TestASelectedVertexDeploymentWithNoProjectFailsSayingSo(t *testing.T) {
+	none := func(string) string { return "" }
+	_, _, err := anthropic.Resolve(anthropic.MapEnv{"CLAUDE_CODE_USE_VERTEX": "1"})
+	if err == nil {
+		t.Fatal("a selected deployment with no project must be an error")
+	}
+	if !strings.Contains(err.Error(), "ANTHROPIC_VERTEX_PROJECT_ID") {
+		t.Fatalf("error = %q; it must name the variable that fixes it", err)
+	}
+
+	// And the failure reaches the caller through the stream, not as a silent
+	// fallback to api.anthropic.com (REQ-PROV-04).
+	var reached bool
+	msg := stream(anthropic.Provider(*testModel(), anthropic.Options{Getenv: none,
+		VertexTokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: testGoogleToken}),
+		Env:               map[string]string{"CLAUDE_CODE_USE_VERTEX": "1"},
+		Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+			reached = true
+			return nil, io.EOF
+		}),
+	}), context.Background(), core.Request{}).Result()
+	if reached {
+		t.Fatal("a misconfigured deployment must not send a request")
+	}
+	if msg == nil || msg.ErrorMessage == "" {
+		t.Fatalf("result = %+v, want an error message", msg)
+	}
+}
+
+// TestALeftoverVertexProjectVariableDoesNotHijackAnAPIKeyDeployment is the
+// reported bug, and it is the sticky-variable half of ruling L-12.
+//
+// An operator tries Claude on Vertex, then goes back: they unset
+// CLAUDE_CODE_USE_VERTEX and export ANTHROPIC_API_KEY. The project variable
+// outlives that decision, and while it selected the deployment on its own
+// every request went to aiplatform.googleapis.com — with the Anthropic key
+// correctly withheld and no ADC token to replace it, so a 401 whose Google
+// body mentions nothing the operator had touched.
+func TestALeftoverVertexProjectVariableDoesNotHijackAnAPIKeyDeployment(t *testing.T) {
+	r := sent(t, anthropic.Options{}, map[string]string{
+		"ANTHROPIC_API_KEY":           "sk-ant-x",
+		"ANTHROPIC_VERTEX_PROJECT_ID": "proj-from-last-week",
+	})
+	if got, want := r.URL.String(), "https://api.anthropic.com/v1/messages"; got != want {
+		t.Fatalf("request URL = %s, want %s; a project is coordinates, and an "+
+			"Anthropic key in the same environment is a decision", got, want)
+	}
+	if r.Header.Get("x-api-key") == "" {
+		t.Error("the direct deployment must still carry the key")
+	}
+}
+
+// TestTheFlagVariableSetToZeroVetoesTheOtherEnvironmentSignals.
+//
+// Reading the flag for truth is not enough on its own: it only stops the flag
+// from selecting the deployment, and on the machine that has the other
+// variables there is then no way to spell "not Vertex" at all. An explicit off
+// has to beat them.
+func TestTheFlagVariableSetToZeroVetoesTheOtherEnvironmentSignals(t *testing.T) {
+	for _, off := range []string{"0", "false", "no", "off", "OFF"} {
+		r := sent(t, anthropic.Options{}, map[string]string{
+			"CLAUDE_CODE_USE_VERTEX":      off,
+			"ANTHROPIC_VERTEX_PROJECT_ID": "proj-1",
+			"ANTHROPIC_API_KEY":           "sk-ant-direct",
+		})
+		if r == nil {
+			t.Fatalf("CLAUDE_CODE_USE_VERTEX=%q: no request was made", off)
+		}
+		if got, want := r.URL.String(), "https://api.anthropic.com/v1/messages"; got != want {
+			t.Errorf("CLAUDE_CODE_USE_VERTEX=%q gave %s, want %s", off, got, want)
+		}
+	}
+}
+
+// TestExplicitConfigurationOutranksTheVeto: Options.VertexProject and a base
+// URL that IS a Vertex host are not environment leftovers. The first is a
+// deliberate act of the embedding program; the second is the endpoint itself,
+// and /v1/messages sent there is a 404 whatever the flag says.
+func TestExplicitConfigurationOutranksTheVeto(t *testing.T) {
+	env := map[string]string{
+		"CLAUDE_CODE_USE_VERTEX": "0",
+		"ANTHROPIC_API_KEY":      "sk-ant-x",
+	}
+	const path = "/v1/projects/proj-1/locations/us-east5/publishers/anthropic/" +
+		"models/claude-test:streamRawPredict"
+
+	r := sent(t, anthropic.Options{VertexProject: "proj-1", VertexLocation: "us-east5"}, env)
+	if got, want := r.URL.String(), "https://us-east5-aiplatform.googleapis.com"+path; got != want {
+		t.Errorf("Options.VertexProject gave %s, want %s", got, want)
+	}
+}
+
+// TestAVertexAuthFailureNamesTheDeploymentAndWhatSelectedIt.
+//
+// The body Vertex returns for a missing credential names neither Claude, nor
+// the deployment, nor the setting that routed the request to Google — and
+// under this package's "anthropic:" prefix it reads as an Anthropic outage.
+// The one thing the operator needs is the name of the variable to unset.
+func TestAVertexAuthFailureNamesTheDeploymentAndWhatSelectedIt(t *testing.T) {
+	const body = `{"error":{"code":401,"message":"Request is missing required ` +
+		`authentication credential.","status":"UNAUTHENTICATED"}}`
+	req := core.Request{
+		Messages: core.Messages{core.UserMessage{Content: core.Content{core.TextBlock{Text: "hi"}}}},
+	}
+	msg := stream(anthropic.Provider(*testModel(), anthropic.Options{Getenv: func(string) string { return "" },
+		VertexTokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: testGoogleToken}),
+		Env:               map[string]string{"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "proj-1"},
+		Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 401, Header: http.Header{},
+				Body: io.NopCloser(strings.NewReader(body))}, nil
+		}),
+	}), context.Background(), req).Result()
+	if msg == nil || msg.ErrorMessage == "" {
+		t.Fatalf("result = %+v, want an error message", msg)
+	}
+	for _, want := range []string{
+		"Vertex AI", "proj-1", "global",
+		"ANTHROPIC_VERTEX_PROJECT_ID", // what selected it, and what to unset
+		"CLAUDE_CODE_USE_VERTEX=0",    // the other way out
+	} {
+		if !strings.Contains(msg.ErrorMessage, want) {
+			t.Errorf("error message does not mention %q:\n%s", want, msg.ErrorMessage)
+		}
+	}
+}
+
+// TestTheDirectDeploymentAddsNoVertexNoteToItsOwnFailures: the note is a
+// diagnosis of one deployment, and pasting it onto an ordinary bad-key 401
+// from api.anthropic.com would send the operator after the wrong thing.
+func TestTheDirectDeploymentAddsNoVertexNoteToItsOwnFailures(t *testing.T) {
+	req := core.Request{
+		Messages: core.Messages{core.UserMessage{Content: core.Content{core.TextBlock{Text: "hi"}}}},
+	}
+	msg := stream(anthropic.Provider(*testModel(), anthropic.Options{Getenv: func(string) string { return "" },
+		VertexTokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: testGoogleToken}),
+		Env:               map[string]string{"ANTHROPIC_API_KEY": "sk-ant-wrong"},
+		Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 401, Header: http.Header{},
+				Body: io.NopCloser(strings.NewReader(`{"error":{"message":"invalid x-api-key"}}`))}, nil
+		}),
+	}), context.Background(), req).Result()
+	if msg == nil {
+		t.Fatal("want a result")
+	}
+	if strings.Contains(msg.ErrorMessage, "Vertex") {
+		t.Fatalf("a direct 401 must not be explained as a Vertex one:\n%s", msg.ErrorMessage)
+	}
+}
+
+// TestAnAPIKeyIsNotEvidenceOfTheDirectDeploymentWhenVertexIsChosenOutright.
+// The key is dropped either way (it is not a Vertex credential); what must not
+// happen is the key silently un-choosing a deployment the operator asked for.
+func TestAnAPIKeyIsNotEvidenceOfTheDirectDeploymentWhenVertexIsChosenOutright(t *testing.T) {
+	_, src, err := anthropic.Resolve(anthropic.MapEnv{
+		"CLAUDE_CODE_USE_VERTEX":      "1",
+		"ANTHROPIC_VERTEX_PROJECT_ID": "proj-1",
+		"ANTHROPIC_API_KEY":           "sk-ant-x",
+	})
+	if err != nil || src != anthropic.SourceVertex {
+		t.Fatalf("source = %q, err = %v: an explicit CLAUDE_CODE_USE_VERTEX=1 must select Vertex regardless of the key", src, err)
+	}
+}
+
+// TestALeftoverVertexProxyDoesNotHijackAnAPIKeyDeploymentEither.
+//
+// ANTHROPIC_VERTEX_BASE_URL is Vertex-ONLY: with the deployment off it names
+// no endpoint at all, because the direct path never reads it. That makes it a
+// sticky leftover of exactly the kind the project variable is, and it is
+// ranked with it rather than with a base URL the direct deployment would also
+// have used.
+func TestALeftoverVertexProxyDoesNotHijackAnAPIKeyDeploymentEither(t *testing.T) {
+	env := map[string]string{
+		"ANTHROPIC_API_KEY":         "sk-ant-x",
+		"ANTHROPIC_VERTEX_BASE_URL": "https://us-east5-aiplatform.googleapis.com",
+	}
+	if got, want := sent(t, anthropic.Options{}, env).URL.String(),
+		"https://api.anthropic.com/v1/messages"; got != want {
+		t.Fatalf("request URL = %s, want %s", got, want)
+	}
+}
+
+// TestAnAnthropicBearerIsNeverSentToTheVertexEndpoint is the bearer half of
+// TestAnAnthropicAPIKeyIsNeverSentToTheVertexEndpoint. ANTHROPIC_OAUTH_TOKEN
+// is always an Anthropic-issued token, and an sk-ant- value is one wherever
+// it came from; a Google access token is neither.
+func TestAnAnthropicBearerIsNeverSentToTheVertexEndpoint(t *testing.T) {
+	vertex := func(extra map[string]string) map[string]string {
+		env := map[string]string{"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "proj-1"}
+		for k, v := range extra {
+			env[k] = v
+		}
+		return env
+	}
+	for name, env := range map[string]map[string]string{
+		"oauth token":              vertex(map[string]string{"ANTHROPIC_OAUTH_TOKEN": "sk-ant-oat01-SECRET"}),
+		"anthropic token in auth":  vertex(map[string]string{"ANTHROPIC_AUTH_TOKEN": "sk-ant-oat01-SECRET"}),
+		"oauth token and api key":  vertex(map[string]string{"ANTHROPIC_OAUTH_TOKEN": "sk-ant-oat01-SECRET", "ANTHROPIC_API_KEY": "sk-ant-api03-SECRET"}),
+		"options project selected": {"ANTHROPIC_OAUTH_TOKEN": "sk-ant-oat01-SECRET"},
+	} {
+		opts := anthropic.Options{}
+		if name == "options project selected" {
+			opts.VertexProject = "proj-1"
+		}
+		r := sent(t, opts, env)
+		if !strings.Contains(r.URL.Host, "aiplatform.googleapis.com") {
+			t.Fatalf("%s: sent to %s, want the Vertex host", name, r.URL)
+		}
+		for _, h := range []string{"Authorization", "x-api-key"} {
+			if got := r.Header.Get(h); strings.Contains(got, "SECRET") {
+				t.Errorf("%s: %s = %q; an Anthropic credential must never reach a Google endpoint", name, h, got)
+			}
+		}
+	}
+
+	// A Google access token in ANTHROPIC_AUTH_TOKEN survives a leftover API
+	// key, whichever the direct deployment would prefer.
+	r := sent(t, anthropic.Options{}, vertex(map[string]string{
+		"ANTHROPIC_AUTH_TOKEN": "ya29.access-token", "ANTHROPIC_API_KEY": "sk-ant-api03-SECRET"}))
+	if got := r.Header.Get("Authorization"); got != "Bearer ya29.access-token" {
+		t.Fatalf("Authorization = %q, want the Google token to survive the leftover API key", got)
+	}
+}
+
+// TestAVertex401NamesTheCredentialsItWithheld: the note says which
+// Anthropic-issued variables are set and were kept off the Google endpoint,
+// and claims nothing about one that is not set.
+func TestAVertex401NamesTheCredentialsItWithheld(t *testing.T) {
+	env := map[string]string{"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "proj-1",
+		"ANTHROPIC_OAUTH_TOKEN": "sk-ant-oat01-x"}
+	msg, _, _ := run(t, testModel(), core.Request{},
+		anthropic.Options{Getenv: func(string) string { return "" }, Env: env,
+			VertexTokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: testGoogleToken})}, 401, `{}`)
+	if !strings.Contains(msg.ErrorMessage, "ANTHROPIC_OAUTH_TOKEN") ||
+		!strings.Contains(msg.ErrorMessage, "never sent to a Google endpoint") {
+		t.Fatalf("error = %q, want it to name ANTHROPIC_OAUTH_TOKEN as withheld", msg.ErrorMessage)
+	}
+	if strings.Contains(msg.ErrorMessage, "ANTHROPIC_API_KEY — which is set") {
+		t.Fatalf("error = %q claims ANTHROPIC_API_KEY is set; it is not", msg.ErrorMessage)
+	}
+}

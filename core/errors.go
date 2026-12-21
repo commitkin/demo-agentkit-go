@@ -1,0 +1,48 @@
+package core
+
+import "errors"
+
+// Sentinel errors of REQ-GO-09, all comparable with errors.Is.
+var (
+	ErrMaxTurns       = errors.New("agentkit: maximum turns reached")
+	ErrBudgetExceeded = errors.New("agentkit: budget exceeded")
+	ErrToolRejected   = errors.New("agentkit: tool call rejected")
+	ErrRefusal        = errors.New("agentkit: model refused the request")
+	// ErrBusy: a conflicting operation was attempted while a turn was in
+	// flight (REQ-LOOP-15). The caller may retry; it is never queued.
+	ErrBusy = errors.New("agentkit: agent is busy")
+	// ErrAborted: stopped by Agent.Abort(), deliberately distinguishable from
+	// context.Canceled, which signals the caller's own ctx (REQ-GO-09).
+	ErrAborted       = errors.New("agentkit: run aborted")
+	ErrStreamOverrun = errors.New("agentkit: stream consumer overrun")
+
+	// ErrNoNestedCaller: CallNested was used where no NestedCaller is
+	// attached — a tool that declares no ReachableTools, or one called
+	// outside an agent run.
+	ErrNoNestedCaller = errors.New(
+		"agentkit: no nested caller on the context; only a tool that declares ReachableTools can call other tools")
+	// ErrTerminated: an interceptor voted to end the run during a nested
+	// call. The wrapper should stop and return; its result carries the vote
+	// to the batch whatever it returns.
+	ErrTerminated = errors.New("agentkit: run terminated by an interceptor during a nested call")
+
+	// Raised by the loop / session layer.
+	ErrNotContinuable = errors.New("agentkit: transcript is not continuable")
+	ErrSessionExists  = errors.New("agentkit: session log already exists at path")
+	// ErrSessionNotEmpty makes the forbidden "construct, then patch the model
+	// onto it" resume a runtime failure on the first line rather than a style
+	// violation (REQ-SESS-02).
+	ErrSessionNotEmpty = errors.New(
+		"agentkit: session store is not empty; resume with LoadSession + NewAgentFromSession")
+
+	// ErrUnguardedExecute is OQ-8's resolution: an agent whose tool set
+	// reaches a shell tool (execute, run_command) with no Guard is refused by
+	// agentkit.New, before any request. A headless
+	// embedder with no policy would otherwise hand the model an unrestricted
+	// shell by omission. Supply an interceptor — RestrictedPolicy is the
+	// shipped starting point — or pass AllowAllToolCalls to say so explicitly.
+	ErrUnguardedExecute = errors.New(
+		"agentkit: a shell tool is reachable but Config.Guard is nil; " +
+			"supply an interceptor (guard.Restricted is the shipped starting point) " +
+			"or guard.AllowAll to opt out explicitly (OQ-8)")
+)
